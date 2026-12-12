@@ -2,7 +2,7 @@ package Mojo::Content;
 use Mojo::Base 'Mojo::EventEmitter';
 
 use Carp                qw(croak);
-use Compress::Raw::Zlib qw(WANT_GZIP Z_STREAM_END);
+use Compress::Raw::Zlib qw(WANT_GZIP Z_BUF_ERROR Z_OK Z_STREAM_END);
 use Mojo::Headers;
 use Mojo::SSE    qw(build_event parse_event);
 use Scalar::Util qw(looks_like_number);
@@ -74,15 +74,15 @@ sub parse {
   $self->_parse_until_body(@_);
   return $self if $self->{state} eq 'headers';
 
+  # SSE connection established
+  $self->emit('sse') if $self->is_sse && !$self->{sse}++;
+
   # Chunked content
   $self->{real_size} //= 0;
   if ($self->is_chunked) {
     $self->_parse_chunked;
     $self->{state} = 'finished' if ($self->{chunk_state} // '') eq 'finished';
   }
-
-  # SSE
-  elsif ($self->is_sse) { $self->_parse_sse }
 
   # Not chunked, pass through to second buffer
   else {
@@ -189,13 +189,17 @@ sub _decompress {
   my ($self, $chunk) = @_;
 
   # No compression
-  return $self->emit(read => $chunk) unless $self->auto_decompress && $self->is_compressed;
+  return $self->_parse_body($chunk) unless $self->auto_decompress && $self->is_compressed;
 
-  # Decompress
+  # Decompress (in small pieces to limit memory usage)
   $self->{post_buffer} .= $chunk;
-  my $gz     = $self->{gz} //= Compress::Raw::Zlib::Inflate->new(WindowBits => WANT_GZIP);
-  my $status = $gz->inflate(\$self->{post_buffer}, my $out);
-  $self->emit(read => $out) if defined $out;
+  my $gz = $self->{gz}
+    //= Compress::Raw::Zlib::Inflate->new(WindowBits => WANT_GZIP, LimitOutput => 1, Bufsize => 131072);
+  my ($status, $out);
+  do {
+    $status = $gz->inflate(\$self->{post_buffer}, $out);
+    $self->_parse_body($out) if length $out;
+  } while ($status == Z_OK || $status == Z_BUF_ERROR) && (length $self->{post_buffer} || length $out);
 
   # Replace Content-Encoding with Content-Length
   $self->headers->content_length($gz->total_out)->remove('Content-Encoding') if $status == Z_STREAM_END;
@@ -269,20 +273,6 @@ sub _parse_headers {
   $self->{header_size} = $self->{raw_size} - length $leftovers;
 }
 
-sub _parse_sse {
-  my $self = shift;
-
-  # Connection established
-  $self->emit('sse') unless $self->{sse};
-  $self->{sse} = 1;
-
-  # Parse SSE
-  while (my $event = parse_event(\$self->{pre_buffer})) { $self->emit(sse => $event) }
-
-  # Check buffer size
-  @$self{qw(state limit)} = ('finished', 1) if length($self->{pre_buffer} // '') > $self->max_buffer_size;
-}
-
 sub _parse_until_body {
   my ($self, $chunk) = @_;
 
@@ -290,6 +280,20 @@ sub _parse_until_body {
   $self->{pre_buffer} .= $chunk;
   $self->_parse_headers if ($self->{state} ||= 'headers') eq 'headers';
   $self->emit('body')   if $self->{state} ne 'headers' && !$self->{body}++;
+}
+
+sub _parse_body {
+  my ($self, $chunk) = @_;
+
+  # Not SSE
+  return $self->emit(read => $chunk) unless $self->is_sse;
+
+  # Parse SSE (without transfer and content encoding)
+  $self->{sse_buffer} .= $chunk;
+  while (my $event = parse_event(\$self->{sse_buffer})) { $self->emit(sse => $event) }
+
+  # Check buffer size
+  @$self{qw(state limit)} = ('finished', 1) if length $self->{sse_buffer} > $self->max_buffer_size;
 }
 
 1;
