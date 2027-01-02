@@ -576,6 +576,13 @@ subtest 'Load cookies from Netscape cookies.txt file' => sub {
     is_deeply $jar->file($cookies->child('missing.txt')->to_string)->load->all, [], 'no cookies';
   };
 
+  subtest 'Windows line endings' => sub {
+    my $tmp  = tempdir;
+    my $file = $tmp->child('windows.txt')->spew("example.com\tFALSE\t/\tFALSE\t0\ta\tb\x0d\x0a");
+    my $jar  = Mojo::UserAgent::CookieJar->new(file => $file->to_string)->load;
+    is $jar->all->[0]->value, 'b', 'right value';
+  };
+
   subtest 'Load file created by curl' => sub {
     my $jar     = Mojo::UserAgent::CookieJar->new;
     my $cookies = $jar->file($cookies->child('curl.txt')->to_string)->load->all;
@@ -633,6 +640,13 @@ subtest 'Load cookies from Netscape cookies.txt file' => sub {
     is $cookies->[5]->secure,    0, 'not secure';
     is $cookies->[5]->httponly,  0, 'not HttpOnly';
     is $cookies->[5]->host_only, 1, 'does not allow subdomains';
+  };
+
+  subtest 'Load file without any other modules' => sub {
+    my $code = 'print scalar @{Mojo::UserAgent::CookieJar->new(file => shift)->load->all}';
+    open my $perl, '-|', $^X, (map {"-I$_"} @INC), '-MMojo::UserAgent::CookieJar', '-e', $code,
+      $cookies->child('curl.txt')->to_string;
+    is readline($perl), 6, 'right number of cookies';
   };
 };
 
@@ -710,6 +724,15 @@ subtest 'Save cookies to Netscape cookies.txt file' => sub {
     is $cookies->[0]->path,   '/',               'right path';
     ok !$cookies->[0]->expires, 'does not expire';
     ok !$cookies->[1],          'no more cookies';
+  };
+
+  subtest 'Empty value' => sub {
+    my $file = $tmp->child('empty_value.txt');
+    my $jar  = Mojo::UserAgent::CookieJar->new(file => $file->to_string);
+    $jar->add(Mojo::Cookie::Response->new(domain => 'example.com', path => '/', name => 'a', value => ''))->save;
+    my $cookies = $jar->empty->load->all;
+    is $cookies->[0]->name,  'a', 'right name';
+    is $cookies->[0]->value, '',  'right value';
   };
 };
 

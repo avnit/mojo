@@ -13,6 +13,7 @@ use Mojo::Promise;
 use Mojo::Log;
 use Mojo::Server::Daemon;
 use Mojo::UserAgent;
+use Mojo::WebSocket qw(WS_TEXT build_frame);
 use Mojolicious;
 
 package TestApp;
@@ -171,6 +172,14 @@ $app->routes->any(
   }
 );
 
+$app->routes->get(
+  '/large_headers' => sub {
+    my $c = shift;
+    $c->res->headers->header("X-Test-$_" => 'a' x 8000) for 1 .. 20;
+    $c->render(text => 'Large!');
+  }
+);
+
 $app->routes->any('/*whatever' => {text => 'Whatever!'});
 
 subtest 'Normal request' => sub {
@@ -178,6 +187,15 @@ subtest 'Normal request' => sub {
   ok $tx->keep_alive, 'will be kept alive';
   is $tx->res->code, 200,         'right status';
   is $tx->res->body, 'Whatever!', 'right content';
+};
+
+subtest 'Headers larger than a single chunk' => sub {
+  my $tx = $ua->get('/large_headers');
+  ok $tx->keep_alive, 'will be kept alive';
+  is $tx->res->code,                         200,        'right status';
+  is $tx->res->headers->header('X-Test-1'),  'a' x 8000, 'right "X-Test-1" value';
+  is $tx->res->headers->header('X-Test-20'), 'a' x 8000, 'right "X-Test-20" value';
+  is $tx->res->body,                         'Large!',   'right content';
 };
 
 subtest 'Keep-alive request' => sub {
@@ -343,6 +361,78 @@ subtest 'Pipelined with chunked HTTP/1.0 request' => sub {
   ok $closed, 'connection has been closed';
 };
 
+subtest 'Too much pipelined data' => sub {
+  local $ENV{MOJO_MAX_LEFTOVER_SIZE} = 1024;
+  my $daemon = Mojo::Server::Daemon->new({listen => ['http://127.0.0.1'], silent => 1})->unsubscribe('request');
+  my $port   = $daemon->start->ports->[0];
+  my $write  = sub {
+    my $data = shift;
+    my ($buffer, $closed) = ('');
+    Mojo::IOLoop->client(
+      {port => $port} => sub {
+        my ($loop, $err, $stream) = @_;
+        $stream->on(read  => sub { $buffer .= pop });
+        $stream->on(close => sub { $closed++; Mojo::IOLoop->stop });
+        $stream->write($data);
+      }
+    );
+    my $timer = Mojo::IOLoop->timer(3 => sub { Mojo::IOLoop->stop });
+    Mojo::IOLoop->start;
+    Mojo::IOLoop->remove($timer);
+    return $buffer, $closed;
+  };
+
+  subtest 'HTTP' => sub {
+    my $data = "GET /pipeline1/ HTTP/1.1\x0d\x0a\x0d\x0a" . "GET /pipeline2/ HTTP/1.1\x0d\x0a\x0d\x0a" x 7000;
+    my @requests;
+    $daemon->on(
+      request => sub {
+        my ($daemon, $tx) = @_;
+        push @requests, $tx->req->url->path->to_string;
+        $tx->res->code(200);
+        $tx->res->body('Works!');
+        return $tx->resume if @requests > 1;
+
+        # Everything has to arrive before the response is sent
+        Mojo::IOLoop->stream($tx->connection)->on(read => sub { $tx->resume if shift->bytes_read == length $data });
+      }
+    );
+    my ($buffer, $closed) = $write->($data);
+    $daemon->unsubscribe('request');
+    is_deeply \@requests, ['/pipeline1/'], 'one request';
+    like $buffer, qr/^HTTP\/1\.1 200 OK.*Works!$/s, 'right response';
+    ok $closed, 'connection has been closed';
+  };
+
+  subtest 'WebSocket' => sub {
+    my $data
+      = "GET / HTTP/1.1\x0d\x0a"
+      . "Connection: Upgrade\x0d\x0a"
+      . "Upgrade: websocket\x0d\x0a"
+      . "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\x0d\x0a"
+      . "Sec-WebSocket-Version: 13\x0d\x0a\x0d\x0a"
+      . build_frame(1, 1, 0, 0, 0, WS_TEXT, 'test') x 20000;
+    my ($messages, @finish) = (0);
+    $daemon->on(
+      request => sub {
+        my ($daemon, $ws) = @_;
+        $ws->on(message => sub { $messages++ });
+        $ws->on(finish  => sub { push @finish, $_[1] });
+        $ws->handshake->res->code(101);
+
+        # Everything has to arrive before the response is sent
+        Mojo::IOLoop->stream($ws->connection)
+          ->on(read => sub { $ws->handshake->resume if shift->bytes_read == length $data });
+      }
+    );
+    my ($buffer, $closed) = $write->($data);
+    like $buffer, qr/^HTTP\/1\.1 101 Switching Protocols/, 'right response';
+    is $messages, 0, 'no messages';
+    is_deeply \@finish, [1006], 'WebSocket has been closed';
+    ok $closed, 'connection has been closed';
+  };
+};
+
 subtest 'Chunked HTTP/1.0 response' => sub {
   my $tx = Mojo::Transaction::HTTP->new;
   $tx->res->parse("HTTP/1.0 200 OK\x0d\x0aConnection: keep-alive\x0d\x0aContent-Length: 3\x0d\x0a\x0d\x0aabc");
@@ -469,6 +559,31 @@ subtest 'Bad requests' => sub {
     like $buffer, qr/Connection: close/,  'connection has been closed';
     is_deeply \@requests, ['/body'], 'application has been reached';
   };
+};
+
+subtest 'Headers built before the body has been received' => sub {
+  my $daemon = Mojo::Server::Daemon->new({listen => ['http://127.0.0.1'], silent => 1});
+  $daemon->app->hook(
+    after_build_tx => sub {
+      my $tx = shift;
+      $tx->req->content->on(body => sub { $tx->req->build_headers });
+    }
+  );
+  my $port = $daemon->start->ports->[0];
+  my @requests;
+  $daemon->on(request => sub { push @requests, pop->req->url->path->to_string });
+  my $body = "GET /body HTTP/1.1\x0d\x0a\x0d\x0a";
+  my $head = "POST /upload HTTP/1.1\x0d\x0aContent-Length: @{[length $body]}\x0d\x0a\x0d\x0a";
+  my $next = "GET /next HTTP/1.1\x0d\x0aConnection: close\x0d\x0a\x0d\x0a";
+  Mojo::IOLoop->client(
+    {port => $port} => sub {
+      my ($loop, $err, $stream) = @_;
+      $stream->on(close => sub { Mojo::IOLoop->stop });
+      $stream->write("$head$body$next");
+    }
+  );
+  Mojo::IOLoop->start;
+  is_deeply \@requests, ['/upload', '/next'], 'body has not been handled as another request';
 };
 
 subtest 'Body does not match "Content-Length"' => sub {

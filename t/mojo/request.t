@@ -356,12 +356,13 @@ subtest 'Parse pipelined HTTP 1.1 messages exceeding leftover limit' => sub {
   is length($req->content->leftovers), 360138, 'right size';
   $req->parse("GET /five HTTP/1.1\x0d\x0a");
   $req->parse("Content-Length: 120000\x0d\x0a\x0d\x0a@{['e' x 120000]}");
-  is length($req->content->leftovers), 360138,       'right size';
-  is $req->error,                      undef,        'no error';
-  is $req->method,                     'GET',        'right method';
-  is $req->version,                    '1.1',        'right version';
-  is $req->url,                        '/one',       'right URL';
-  is $req->body,                       'a' x 120000, 'right content';
+  is length($req->content->leftovers), 360138, 'right size';
+  ok $req->is_limit_exceeded, 'limit is exceeded';
+  is $req->error->{message}, 'Maximum buffer size exceeded', 'right error';
+  is $req->method,           'GET',                          'right method';
+  is $req->version,          '1.1',                          'right version';
+  is $req->url,              '/one',                         'right URL';
+  is $req->body,             'a' x 120000,                   'right content';
 };
 
 subtest 'Parse pipelined HTTP 1.1 messages exceeding leftover limit (chunked)' => sub {
@@ -386,12 +387,13 @@ subtest 'Parse pipelined HTTP 1.1 messages exceeding leftover limit (chunked)' =
   is length($req->content->leftovers), 360138, 'right size';
   $req->parse("GET /five HTTP/1.1\x0d\x0a");
   $req->parse("Content-Length: 120000\x0d\x0a\x0d\x0a@{['e' x 120000]}");
-  is length($req->content->leftovers), 360138,       'right size';
-  is $req->error,                      undef,        'no error';
-  is $req->method,                     'GET',        'right method';
-  is $req->version,                    '1.1',        'right version';
-  is $req->url,                        '/one',       'right URL';
-  is $req->body,                       'a' x 120000, 'right content';
+  is length($req->content->leftovers), 360138, 'right size';
+  ok $req->is_limit_exceeded, 'limit is exceeded';
+  is $req->error->{message}, 'Maximum buffer size exceeded', 'right error';
+  is $req->method,           'GET',                          'right method';
+  is $req->version,          '1.1',                          'right version';
+  is $req->url,              '/one',                         'right URL';
+  is $req->body,             'a' x 120000,                   'right content';
 };
 
 subtest 'Parse HTTP 1.1 multipart request exceeding part limit' => sub {
@@ -2694,6 +2696,40 @@ subtest 'Headers from a request with different content' => sub {
     $req->headers->content_length(100);
     $req->content->write('Hello');
     is $req->fix_headers->headers->content_length, 100, 'right "Content-Length" value';
+  };
+
+  subtest 'Dynamic content (chunked)' => sub {
+    my $req = Mojo::Message::Request->new(method => 'PUT');
+    $req->headers->content_length(100);
+    $req->content->write_chunk('Hello');
+    is $req->fix_headers->headers->content_length, undef,     'no "Content-Length" value';
+    is $req->headers->transfer_encoding,           'chunked', 'right "Transfer-Encoding" value';
+  };
+};
+
+subtest 'Build headers before the content has been received' => sub {
+  my $build = sub {
+    my $req = Mojo::Message::Request->new;
+    $req->content->on(body => sub { $req->build_headers });
+    $req->parse($_) for @_;
+    return $req;
+  };
+
+  subtest 'Content-Length' => sub {
+    my $req = $build->("POST / HTTP/1.1\x0d\x0aContent-Length: 5\x0d\x0a\x0d\x0a", 'Hello');
+    ok $req->is_finished, 'request is finished';
+    is $req->body,               'Hello', 'right content';
+    is $req->content->leftovers, '',      'no leftovers';
+  };
+
+  subtest 'Chunked' => sub {
+    my $req = $build->(
+      "POST / HTTP/1.1\x0d\x0aTransfer-Encoding: chunked\x0d\x0a\x0d\x0a",
+      "5\x0d\x0aHello\x0d\x0a0\x0d\x0a\x0d\x0a"
+    );
+    ok $req->is_finished, 'request is finished';
+    is $req->body,               'Hello', 'right content';
+    is $req->content->leftovers, '',      'no leftovers';
   };
 };
 

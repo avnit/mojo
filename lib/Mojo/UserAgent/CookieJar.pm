@@ -3,6 +3,7 @@ use Mojo::Base -base;
 
 use List::Util qw(first reduce sum);
 use Mojo::Cookie::Request;
+use Mojo::Cookie::Response;
 use Mojo::File qw(path tempfile);
 use Mojo::Path;
 use Scalar::Util qw(looks_like_number);
@@ -137,13 +138,13 @@ sub load {
   my $file = $self->file;
   return $self unless $file && -r $file;
 
-  for my $line (split "\n", path($file)->slurp) {
+  for my $line (split /\r?\n/, path($file)->slurp) {
 
     # Prefix used by curl for HttpOnly cookies
     my $httponly = $line =~ s/^#HttpOnly_// ? 1 : 0;
     next if $line =~ /^#/;
 
-    my @values = split "\t", $line;
+    my @values = split "\t", $line, -1;
     next if @values != 7;
 
     $self->add(Mojo::Cookie::Response->new({

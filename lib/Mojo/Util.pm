@@ -409,7 +409,8 @@ sub secure_compare {
   my ($one, $two) = @_;
   my $r = length $one != length $two;
   $two = $one if $r;
-  $r |= ord(substr $one, $_) ^ ord(substr $two, $_) for 0 .. length($one) - 1;
+  utf8::encode $_ for $one, $two;
+  $r |= ($one ^ $two) =~ tr/\0//c;
   return $r == 0;
 }
 
@@ -501,9 +502,7 @@ sub url_unescape {
 
 sub xml_escape {
   return $_[0] if ref $_[0] && ref $_[0] eq 'Mojo::ByteStream';
-  my $str = shift // '';
-  $str =~ s/([&<>"'])/$XML{$1}/ge;
-  return $str;
+  return ($_[0] // '') =~ s/([&<>"'])/$XML{$1}/ger;
 }
 
 sub xor_encode {
@@ -935,7 +934,7 @@ addresses must be equivalent.
   # True
   network_contains('10.0.0.0/8', '10.10.10.10');
   network_contains('10.10.10.10', '10.10.10.10');
-  network_contains('fc00::/7', 'fc::c0:ff:ee');
+  network_contains('fc00::/7', 'fc00::c0:ff:ee');
   network_contains('10.0.0.0/8', '::ffff:10.10.10.10');
 
   # False

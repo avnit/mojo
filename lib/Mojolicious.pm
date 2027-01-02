@@ -57,7 +57,7 @@ has ua        => sub { Mojo::UserAgent->new };
 has validator => sub { Mojolicious::Validator->new };
 
 our $CODENAME = 'Waffle';
-our $VERSION  = '9.56';
+our $VERSION  = '9.58';
 
 sub BUILD_DYNAMIC {
   my ($class, $method, $dyn_methods) = @_;
@@ -1166,6 +1166,8 @@ Nic Sandfield
 Niels Peter Roest
 
 Nils Diewald
+
+Nohin Tafsir Rafi
 
 Oleg Zhelo
 

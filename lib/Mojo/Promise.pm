@@ -4,16 +4,19 @@ use Mojo::Base -base;
 use Carp qw(carp croak);
 use Mojo::Exception;
 use Mojo::IOLoop;
-use Scalar::Util qw(blessed);
+use Scalar::Util qw(blessed weaken);
 
 use constant DEBUG => $ENV{MOJO_PROMISE_DEBUG} || 0;
 
-has ioloop => sub { Mojo::IOLoop->singleton }, weak => 1;
-
 sub AWAIT_CHAIN_CANCEL { }
-sub AWAIT_CLONE        { _await('clone', @_) }
-sub AWAIT_DONE         { _settle_await(resolve => @_) }
-sub AWAIT_FAIL         { _settle_await(reject  => @_) }
+
+sub AWAIT_CLONE {
+  my $promise = shift->clone;
+  return $promise->{cycle} = $promise;
+}
+
+sub AWAIT_DONE { _settle_await(resolve => @_) }
+sub AWAIT_FAIL { _settle_await(reject  => @_) }
 
 sub AWAIT_GET {
   my $self    = shift;
@@ -31,8 +34,8 @@ sub AWAIT_IS_READY {
   return !!$self->{results} && !@{$self->{resolve}} && !@{$self->{reject}};
 }
 
-sub AWAIT_NEW_DONE { _await('resolve', @_) }
-sub AWAIT_NEW_FAIL { _await('reject',  @_) }
+sub AWAIT_NEW_DONE { shift->resolve(@_) }
+sub AWAIT_NEW_FAIL { shift->reject(@_) }
 
 sub AWAIT_ON_CANCEL { }
 
@@ -61,9 +64,23 @@ sub any         { _all(3, @_) }
 
 sub catch { shift->then(undef, shift) }
 
-sub clone { $_[0]->new->ioloop($_[0]->ioloop) }
+sub clone {
+  my $self  = shift;
+  my $clone = $self->new;
+  my $loop  = $self->ioloop;
+  $clone->ioloop($loop) unless $loop && $loop == Mojo::IOLoop->singleton;
+  return $clone;
+}
 
 sub finally { shift->_finally(1, @_) }
+
+# Not a regular attribute, a weak reference to the default event loop in every promise would slow down all of them
+sub ioloop {
+  my $self = shift;
+  return exists $self->{ioloop} ? $self->{ioloop} : Mojo::IOLoop->singleton unless @_;
+  weaken($self->{ioloop} = shift);
+  return $self;
+}
 
 sub map {
   my ($class, $options, $cb, @items) = (shift, ref $_[0] eq 'HASH' ? shift : {}, @_);
@@ -103,8 +120,8 @@ sub then {
 
   my $new = $self->clone;
   $self->{handled} = 1;
-  push @{$self->{resolve}}, sub { _then_cb($new, $resolve, 'resolve', @_) };
-  push @{$self->{reject}},  sub { _then_cb($new, $reject,  'reject',  @_) };
+  push @{$self->{resolve}}, [$new, $resolve];
+  push @{$self->{reject}},  [$new, $reject];
 
   $self->_defer if $self->{results};
 
@@ -179,21 +196,18 @@ sub _all {
   return $all;
 }
 
-sub _await {
-  my ($method, $class) = (shift, shift);
-  my $promise = $class->$method(@_);
-  $promise->{cycle} = $promise;
-  return $promise;
-}
-
 sub _defer {
   my $self = shift;
 
   return unless my $results = $self->{results};
-  my $cbs = $self->{status} eq 'resolve' ? $self->{resolve} : $self->{reject};
+  my $status = $self->{status};
+  my $cbs    = $status eq 'resolve' ? $self->{resolve} : $self->{reject};
   @{$self}{qw(cycle resolve reject)} = (undef, [], []);
+  return unless $cbs && @$cbs;
 
-  $self->ioloop->next_tick(sub { $_->(@$results) for @$cbs });
+  $self->ioloop->reactor->next_tick(sub {
+    ref $_ eq 'ARRAY' ? _then_cb(@$_, $status, @$results) : $_->(@$results) for @$cbs;
+  });
 }
 
 sub _finally {
